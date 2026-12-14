@@ -975,6 +975,7 @@ export default function App() {
   const [rollouts, setRollouts] = useState(500)
   const [raceData, setRaceData] = useState<RaceInfo | null>(null)
   const [simResult, setSimResult] = useState<SimResult | null>(null)
+  const [simLoading, setSimLoading] = useState(false)
   const [slide, setSlide] = useState(0)
 
   // ── Race Review & What-If State ──
@@ -1054,10 +1055,13 @@ export default function App() {
   // Live Simulation Trigger
   useEffect(() => {
     if (!raceData) return
+    const controller = new AbortController()
+    setSimLoading(true)
 
     fetch('/api/simulate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
       body: JSON.stringify({
         year: parseInt(year),
         race: selectedRace,
@@ -1074,10 +1078,16 @@ export default function App() {
       })
       .then((res: SimResult) => {
         setSimResult(res)
+        setSimLoading(false)
       })
       .catch((err) => {
-        console.warn('Simulation request failed:', err)
+        if (err?.name !== 'AbortError') {
+          console.warn('Simulation request failed:', err)
+          setSimLoading(false)
+        }
       })
+
+    return () => controller.abort()
   }, [year, selectedRace, driverA, driverB, pitLap, compound, rollouts, raceData])
 
   // Race Review Data Loading
@@ -1549,7 +1559,9 @@ export default function App() {
             <section className="simulator">
               <div className="sim-heading">
                 <div>
-                  <span className="eyebrow">PREDICTIVE MODEL // 15-LAP HORIZON</span>
+                  <span className="eyebrow">
+                    {simLoading ? `COMPUTING ${rollouts} MONTE CARLO ROLLOUTS...` : `PREDICTIVE MODEL // 15-LAP HORIZON · ${rollouts} ROLLOUTS`}
+                  </span>
                   <h2>Undercut simulator</h2>
                 </div>
                 <div className="sim-controls">

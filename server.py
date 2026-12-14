@@ -66,6 +66,7 @@ CIRCUIT_GEOM_CACHE: dict[tuple[int, str], dict[str, Any]] = {}
 SCHEDULES_CACHE: dict[str, list[str]] | None = None
 METADATA_CACHE: dict[str, Any] | None = None
 MODEL_CACHE: tuple[Any, list[str] | None, Any] | None = None
+ALLOW_LIVE_FASTF1: bool = os.environ.get("ALLOW_LIVE_FASTF1", "0" if "PORT" in os.environ else "1") == "1"
 
 TRAINING_SET_RACES = {
     "Abu Dhabi Grand Prix", "Australian Grand Prix", "Austrian Grand Prix",
@@ -300,6 +301,8 @@ def load_race(req: LoadRaceRequest):
             logger.warning(f"Error loading {live_cache_file}: {e}")
 
     try:
+        if not ALLOW_LIVE_FASTF1:
+            raise RuntimeError("Live FastF1 HTTP download disabled in low-memory cloud mode")
         session = load_race_session(req.year, req.race)
         if session is None:
             raise ValueError("Session returned None")
@@ -340,6 +343,10 @@ def simulate(req: SimulateRequest):
     - Causal Empirical Bayes degradation scaling from past laps
     - SHAP Explainability feature attributions
     """
+    sim_cache_key = (req.year, req.race, req.driver_a, req.driver_b, req.sim_lap, req.next_compound.upper(), req.n_rollouts)
+    if sim_cache_key in CACHE_SIMULATE:
+        return CACHE_SIMULATE[sim_cache_key]
+
     key = (req.year, req.race)
     if key not in CACHE_SESSIONS:
         load_race(LoadRaceRequest(year=req.year, race=req.race))
@@ -512,9 +519,10 @@ def simulate(req: SimulateRequest):
     except Exception as e:
         print(f"[SHAP] Error computing SHAP attribution: {e}")
 
-    return {
+    sim_res = {
         "sim_lap": req.sim_lap,
         "compound": req.next_compound,
+        "n_rollouts": req.n_rollouts,
         "horizon_laps": [req.sim_lap + i for i in range(horizon_len)],
         "net_undercut_advantage": net_undercut_advantage,
         "stay_out_lap_times": [round(t, 3) for t in so_times[:horizon_len]],
@@ -533,6 +541,8 @@ def simulate(req: SimulateRequest):
         "rival_gap_s": round(float(rival_gap_s), 2) if rival_gap_s is not None else None,
         "rival_covered": bool(target_strat.get("rival_reaction_triggered", False)),
     }
+    CACHE_SIMULATE[sim_cache_key] = sim_res
+    return sim_res
 
 
 # ── Circuit 3D Geometry ───────────────────────────────────────────────────────
@@ -544,6 +554,24 @@ def get_circuit_geometry(year: int = 2023, race: str = "Bahrain Grand Prix", max
     for the Interactive 3D Circuit Profile Card.
     """
     key = (year, race)
+    if key in CIRCUIT_GEOM_CACHE:
+        return CIRCUIT_GEOM_CACHE[key]
+
+    geom_file = os.path.join("f1_cache", "circuit_geometry_2023_bahrain.json")
+    if os.path.exists(geom_file) and (("bahrain" in race.lower() and year == 2023) or not ALLOW_LIVE_FASTF1):
+        try:
+            with open(geom_file, "r", encoding="utf-8") as f:
+                geom_data = json.load(f)
+            geom_data["year"] = year
+            geom_data["race"] = race
+            CIRCUIT_GEOM_CACHE[key] = geom_data
+            return geom_data
+        except Exception:
+            pass
+
+    if not ALLOW_LIVE_FASTF1:
+        return {"year": year, "race": race, "source": "fallback", "points": []}
+
     session = CACHE_SESSIONS[key]["session"] if key in CACHE_SESSIONS else load_race_session(year, race)
     if session is None:
         return {"year": year, "race": race, "source": "fallback", "points": []}
@@ -635,6 +663,8 @@ def _get_race_review_data(year: int, race: str) -> dict[str, Any]:
         return fallback_rd
 
     try:
+        if not ALLOW_LIVE_FASTF1:
+            raise RuntimeError("Live FastF1 HTTP download disabled in low-memory cloud mode")
         rd = prepare_race_data(year, race, include_session=False)
         rd["fallback_used"] = False
         rd["requested_year"] = year
