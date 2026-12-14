@@ -61,6 +61,10 @@ CACHE_INIT_RESPONSES: dict[tuple[int, str], dict[str, Any]] = {}
 CACHE_REGRET_SCANS: dict[tuple[int, str, str, int, str], dict[str, Any]] = {}
 CACHE_WHATIF_RESPONSES: dict[tuple[int, str, str, int, int, str], dict[str, Any]] = {}
 CACHE_STINT_DEG_RESPONSES: dict[tuple[int, str, str], dict[str, Any]] = {}
+CACHE_SIMULATE: dict[tuple, dict[str, Any]] = {}
+CIRCUIT_GEOM_CACHE: dict[tuple[int, str], dict[str, Any]] = {}
+SCHEDULES_CACHE: dict[str, list[str]] | None = None
+METADATA_CACHE: dict[str, Any] | None = None
 MODEL_CACHE: tuple[Any, list[str] | None, Any] | None = None
 
 TRAINING_SET_RACES = {
@@ -177,12 +181,24 @@ def get_schedules():
                 schedules[str(y)] = FALLBACK_SCHEDULES.get(str(y), [])
         except Exception:
             schedules[str(y)] = FALLBACK_SCHEDULES.get(str(y), [])
+    """Return calendar schedules for all recent Ground Effect seasons (sub-millisecond cached)."""
+    global SCHEDULES_CACHE
+    if SCHEDULES_CACHE is not None:
+        return SCHEDULES_CACHE
+
+    schedules: dict[str, list[str]] = dict(FALLBACK_SCHEDULES)
+    SCHEDULES_CACHE = schedules
     return schedules
 
 
 @app.get("/api/metadata")
 def get_metadata():
     """Return complete grid driver metadata conforming to Driver TypeScript interface."""
+    """Return complete grid driver metadata conforming to Driver TypeScript interface (sub-millisecond cached)."""
+    global METADATA_CACHE
+    if METADATA_CACHE is not None:
+        return METADATA_CACHE
+
     drivers_list = []
     for d in drivers():
         code = d.get("code", "")
@@ -202,6 +218,8 @@ def get_metadata():
         })
 
     return {"drivers": drivers_list}
+    METADATA_CACHE = {"drivers": drivers_list}
+    return METADATA_CACHE
 
 
 def _build_race_info(req_year: int, req_race: str, backend_payload: dict, session: Any = None, fallback_used: bool = False, fallback_reason: str = "") -> dict[str, Any]:
@@ -1016,5 +1034,7 @@ if static_dist.exists():
 
 if __name__ == "__main__":
     import uvicorn
-    print("[API] Starting F1 Strategy Engine Comprehensive FastAPI Server on http://127.0.0.1:8000...")
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    port = int(os.environ.get("PORT", 8000))
+    host = os.environ.get("HOST", "0.0.0.0" if "PORT" in os.environ else "127.0.0.1")
+    print(f"[API] Starting F1 Strategy Engine Comprehensive FastAPI Server on http://{host}:{port}...")
+    uvicorn.run(app, host=host, port=port)

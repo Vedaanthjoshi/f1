@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: f1-strategy-engineer
+    runtime: docker
+    branch: sagar-version
+    plan: free
+    healthCheckPath: /api/schedules
+    envVars:
+      - key: PORT
+        value: 8000
+      - key: HOST
+        value: 0.0.0.0
