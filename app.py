@@ -1,199 +1,226 @@
+"""
+app.py — F1 Strategy Engineer Web Application
+=============================================
+Main application entrypoint. Coordinates the telemetry data pipeline,
+probabilistic XGBoost quantile model, Monte Carlo strategy simulation,
+and modular presentation components.
+"""
+
 import streamlit as st
-import fastf1
 import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
 
-# Local backend modules
-from data_pipeline import is_red_flag_race, clean_lap_data, merge_weather_data
-from feature_engineering import apply_feature_engineering
-from ml_model import prepare_ml_data, train_degradation_model
-from simulation import calculate_pit_loss, simulate_undercut_window
+# Core domain modules
+from pipeline import fetch_season_schedule, load_race_session, process_telemetry_pipeline
+from engine import run_mc_simulation, COMPOUND_MAP
+from ml import load_global_model, compute_shap_explanation
+from ml.trainer import estimate_causal_race_eb
 
-# App Config
-st.set_page_config(page_title="F1 Strategy Engineer", layout="wide", page_icon="🏎️")
-fastf1.Cache.enable_cache('f1_cache')
+# UI components & styling
+from ui.styles import inject_custom_css
+from ui.metadata import driver_profile
+from ui.state import init_session_state, load_requested_race
+from ui.components import (
+    render_homepage_hero,
+    render_event_strip,
+    render_matchup_preview,
+    render_race_setup,
+    render_strategy_table,
+)
+from ui.charts import (
+    render_degradation_chart,
+    render_gap_chart,
+    render_advantage_chart,
+    render_shap_chart,
+)
 
-# --- CACHED DATA LOADERS ---
+# Application Configuration
+st.set_page_config(page_title="F1 Strategy Engineer", layout="wide", page_icon=":racing_car:")
+
+
+# --- CACHED DATA & MODEL LOADERS ---
 @st.cache_data(show_spinner=False)
-def get_schedule(year):
-    schedule = fastf1.get_event_schedule(year)
-    # Filter for valid races (excluding testing)
-    races = schedule[schedule['EventFormat'] != 'testing']['EventName'].tolist()
-    return races
+def get_schedule(year: int) -> list[str]:
+    """Fetch calendar schedule for the chosen season."""
+    return fetch_season_schedule(year)
+
 
 @st.cache_resource(show_spinner=False)
-def load_race_data(year, race_name):
-    # This directly loads the FastF1 session.
-    session = fastf1.get_session(year, race_name, 'R')
-    session.load(weather=True, messages=False)
-    return session
+def load_race_data(year: int, race_name: str):
+    """Load and cache the raw FastF1 race session."""
+    return load_race_session(year, race_name)
+
+
+@st.cache_resource(show_spinner=False)
+def get_model():
+    """Load and memoize the pre-trained Global XGBoost model."""
+    return load_global_model()
+
 
 @st.cache_data(show_spinner=False)
-def process_backend_pipeline(_session):
-    """
-    Executes Phase 1-4 pipeline on the cached session.
-    Returns the ready-to-chart data and trained ML model.
-    """
-    # Phase 1
-    if is_red_flag_race(_session):
-        return None, "Error: Race contains a Red Flag. Filtered out per PRD constraints to maintain valid degradation curves."
-    
-    raw_laps = _session.laps
-    clean_laps = clean_lap_data(raw_laps)
-    weather_data = _session.weather_data
-    final_laps = merge_weather_data(clean_laps, weather_data)
-    
-    # Phase 2
-    engineered_data = apply_feature_engineering(final_laps)
-    
-    # Phase 3
-    ml_data = prepare_ml_data(engineered_data)
-    model, features = train_degradation_model(ml_data)
-    
-    # Phase 4 (Pit loss)
-    pit_loss = calculate_pit_loss(_session)
-    
-    return {
-        'ml_data': ml_data,
-        'model': model,
-        'pit_loss': pit_loss
-    }, None
+def process_pipeline(year: int, race: str, _session):
+    """Execute cleaning, weather merging, feature engineering, and baseline preparation."""
+    return process_telemetry_pipeline(_session)
 
-# --- UI LAYOUT ---
-st.title("🏎️ F1 Strategy Engineer")
-st.markdown("Predict the exact moment a driver becomes vulnerable to an undercut using real telemetry and Machine Learning.")
 
-# Sidebar Controls
-st.sidebar.header("Race Selection")
-# Per User Request: Allow till 2025
-season = st.sidebar.selectbox("Season", list(range(2025, 2017, -1)), index=2) # default to 2023 for safety
+# --- STRATEGY DASHBOARD VIEW ---
+def render_strategy_dashboard():
+    model, features, _ = get_model()
+    if model is None:
+        st.error("Global Model not found! Please run `python train_global_model.py` first.")
+        return
 
-with st.spinner(f"Loading {season} Schedule..."):
-    races = get_schedule(season)
+    with st.spinner(f"Downloading telemetry for {st.session_state['race']}..."):
+        session = load_race_data(st.session_state["year"], st.session_state["race"])
+        backend_payload, error_msg = process_pipeline(st.session_state["year"], st.session_state["race"], session)
 
-race = st.sidebar.selectbox("Grand Prix", races)
-
-# Load Data Button
-if st.sidebar.button("Load Race Data", use_container_width=True):
-    st.session_state['data_loaded'] = False
-    st.session_state['year'] = season
-    st.session_state['race'] = race
-
-# Display UI if data is requested
-if 'year' in st.session_state and 'race' in st.session_state:
-    with st.spinner(f"Downloading telemetry and processing ML pipeline for {st.session_state['race']}..."):
-        session = load_race_data(st.session_state['year'], st.session_state['race'])
-        backend_payload, error_msg = process_backend_pipeline(session)
-    
     if error_msg:
         st.error(error_msg)
+        return
+
+    st.success("Telemetry processed. Global AI Model loaded and ready.")
+
+    ml_data = backend_payload["ml_data"]
+    pit_loss = backend_payload["pit_loss"]
+    drivers = ml_data["Driver"].unique().tolist()
+
+    # Sidebar: Driver Matchup
+    st.sidebar.divider()
+    st.sidebar.header("Driver Comparison")
+    driver_a = st.sidebar.selectbox("Driver A (Target)", drivers, index=0, key="driver_a")
+    driver_b = st.sidebar.selectbox("Driver B (Attacker)", drivers, index=1 if len(drivers) > 1 else 0, key="driver_b")
+
+    # Matchup Header & HUD Cards
+    st.markdown("### Matchup Preview")
+    render_event_strip(st.session_state["year"], st.session_state["race"], driver_a, driver_b)
+    render_matchup_preview(driver_a, driver_b, st.session_state["race"])
+    st.divider()
+
+    df_ab = ml_data[ml_data["Driver"].isin([driver_a, driver_b])]
+    if df_ab.empty:
+        st.warning("No clean racing laps are available for the selected driver pairing. Try another driver or race.")
+        return
+
+    driver_color_map = {
+        driver_a: driver_profile(driver_a)["team"].get("accentColor", "#E10600"),
+        driver_b: driver_profile(driver_b)["team"].get("accentColor", "#27F4D2"),
+    }
+    if driver_color_map[driver_a] == driver_color_map[driver_b]:
+        driver_color_map[driver_b] = "#FFFFFF"
+
+    # Chart 1: Raw Tyre Degradation
+    render_degradation_chart(df_ab, driver_a, driver_b, driver_color_map)
+
+    # Chart 2: Gap Evolution
+    gap_df = render_gap_chart(df_ab, driver_a, driver_b, driver_color_map)
+
+    # Simulation Controls
+    st.divider()
+    st.subheader(f"🎲 Monte Carlo Strategy Optimizer — {driver_a}")
+    sim_col1, sim_col2, sim_col3 = st.columns([1, 1, 2])
+
+    driver_laps = df_ab[df_ab["Driver"] == driver_a]["LapNumber"]
+    min_lap = int(driver_laps.min())
+    max_lap = int(driver_laps.max())
+    default_val = min(min_lap + 15, max_lap)
+
+    sim_lap = sim_col1.number_input("Simulate from Lap", min_value=min_lap, max_value=max_lap, value=default_val)
+    n_rollouts = sim_col2.select_slider("MC Rollouts", options=[200, 500, 1000], value=500)
+    next_compound = sim_col3.selectbox("Chart Compound Detail", ["HARD", "MEDIUM", "SOFT"])
+
+    driver_state_df = ml_data[(ml_data["Driver"] == driver_a) & (ml_data["LapNumber"] == sim_lap)]
+    if driver_state_df.empty:
+        st.warning(f"No valid racing data for {driver_a} on Lap {sim_lap}. Try another lap.")
+        return
+
+    # Extract gap for competitor reaction modeling
+    gap_at_sim = gap_df[gap_df["LapNumber"] == sim_lap]["Gap_Seconds"] if not gap_df.empty else pd.Series()
+    rival_gap_s = float(gap_at_sim.iloc[0]) if not gap_at_sim.empty else None
+
+    current_state = {
+        "tyre_age":         driver_state_df.iloc[0]["tyre_age"],
+        "compound_encoded": driver_state_df.iloc[0]["compound_encoded"],
+        "baseline_pace":    driver_state_df.iloc[0]["baseline_pace"],
+        "Track":            st.session_state["race"],
+        "Driver":           driver_a,
+    }
+    track_env = ml_data[["LapNumber", "track_evolution", "TrackTemp"]].drop_duplicates("LapNumber")
+    past_laps = ml_data[ml_data["LapNumber"] <= sim_lap]
+    race_alpha, race_bias = estimate_causal_race_eb(past_laps, model, features)
+
+    def_state_df = ml_data[(ml_data["Driver"] == driver_b) & (ml_data["LapNumber"] <= sim_lap)].sort_values("LapNumber")
+    defender_state = None
+    if not def_state_df.empty and driver_b != driver_a:
+        d_last = def_state_df.iloc[-1]
+        defender_state = {
+            "tyre_age":         float(d_last["tyre_age"]),
+            "compound_encoded": int(d_last["compound_encoded"]),
+            "baseline_pace":    float(d_last["baseline_pace"]),
+            "Track":            st.session_state["race"],
+            "Driver":           driver_b,
+        }
+
+    # Run Monte Carlo simulation across 6 strategies
+    with st.spinner(f"Running {n_rollouts:,} Monte Carlo rollouts across 6 strategies..."):
+        mc_results = run_mc_simulation(
+            model=model,
+            current_lap=sim_lap,
+            current_state=current_state,
+            track_env=track_env,
+            pit_loss_delta=pit_loss,
+            race_name=st.session_state["race"],
+            n_rollouts=n_rollouts,
+            feature_cols=features,
+            rival_gap_s=rival_gap_s,
+            total_laps=max_lap,
+            race_alpha=race_alpha,
+            race_bias=race_bias,
+            defender_state=defender_state,
+        )
+
+    # Strategy Table
+    render_strategy_table(mc_results, st.session_state["race"], n_rollouts)
+
+    # Chart 3: Net Undercut Advantage
+    st.divider()
+    chart_strat = next(
+        (r for r in mc_results if r.get("compound_encoded") == COMPOUND_MAP[next_compound] and r.get("pit_offset") == 0),
+        mc_results[1] if len(mc_results) > 1 else mc_results[0],
+    )
+    render_advantage_chart(chart_strat, mc_results[0], sim_lap, next_compound)
+
+    # Chart 4: SHAP Explainability
+    with st.spinner("Computing SHAP feature importance..."):
+        shap_plot_df = compute_shap_explanation(model, features, current_state, track_env, sim_lap)
+        render_shap_chart(shap_plot_df, sim_lap)
+
+
+# --- MAIN APPLICATION ORCHESTRATION ---
+inject_custom_css(st.session_state.get("driver_a"), st.session_state.get("driver_b"))
+render_homepage_hero()
+
+default_season = 2023
+with st.spinner(f"Loading {default_season} schedule..."):
+    default_races = get_schedule(default_season)
+
+default_race = default_races[0] if default_races else "Bahrain Grand Prix"
+init_session_state(default_season=default_season, default_race=default_race)
+
+tab_strategy, tab_review = st.tabs(["🏎️ Live Strategy Dashboard", "📋 Race Review & What-If"])
+
+with tab_strategy:
+    render_race_setup(
+        current_season=default_season,
+        races=default_races,
+        current_race=default_race,
+        schedule_loader=get_schedule,
+        on_load_requested=load_requested_race,
+    )
+
+    if "year" in st.session_state and "race" in st.session_state and st.session_state.get("data_loaded"):
+        render_strategy_dashboard()
     else:
-        st.success("Pipeline executed successfully. Mathematical model trained!")
-        
-        ml_data = backend_payload['ml_data']
-        model = backend_payload['model']
-        pit_loss = backend_payload['pit_loss']
-        
-        # Get Finisher List
-        drivers = ml_data['Driver'].unique().tolist()
-        
-        st.sidebar.header("Driver Comparison")
-        driver_a = st.sidebar.selectbox("Driver A (Target)", drivers, index=0)
-        driver_b = st.sidebar.selectbox("Driver B (Attacker)", drivers, index=1 if len(drivers)>1 else 0)
-        
-        st.divider()
-        
-        # 1. Tyre Degradation Chart (Scatter)
-        st.subheader("Tyre Degradation (Raw Pace)")
-        
-        # Filter for the two drivers
-        df_ab = ml_data[ml_data['Driver'].isin([driver_a, driver_b])]
-        
-        color_map = {'SOFT': '#FF3333', 'MEDIUM': '#FFE800', 'HARD': '#E0E0E0'}
-        
-        fig1 = px.scatter(df_ab, x='LapNumber', y='LapTime_s', color='Compound', symbol='Driver', 
-                          color_discrete_map=color_map, hover_data=['tyre_age'],
-                          title=f"Actual Lap Times: {driver_a} vs {driver_b}",
-                          template="plotly_dark")
-        fig1.update_yaxes(autorange="reversed") # In racing, shorter time is better (higher up)
-        st.plotly_chart(fig1, use_container_width=True)
-        
-        # 2. Gap Evolution Chart
-        st.subheader("Gap Evolution")
-        laps_a = df_ab[df_ab['Driver'] == driver_a][['LapNumber', 'Time']]
-        laps_b = df_ab[df_ab['Driver'] == driver_b][['LapNumber', 'Time']]
-        
-        gap_df = pd.merge(laps_a, laps_b, on='LapNumber', suffixes=('_A', '_B'))
-        gap_df['Gap_Seconds'] = (gap_df['Time_A'] - gap_df['Time_B']).dt.total_seconds()
-        
-        fig2 = px.line(gap_df, x='LapNumber', y='Gap_Seconds', 
-                       title=f"Time Gap ({driver_a} behind {driver_b})",
-                       labels={"Gap_Seconds": f"Gap (s) - Positive means {driver_a} is behind"},
-                       template="plotly_dark")
-        fig2.add_hline(y=0, line_dash="dot", line_color="white")
-        st.plotly_chart(fig2, use_container_width=True)
-        
-        # 3. Undercut Simulation
-        st.divider()
-        st.subheader(f"Undercut Window Simulation ({driver_a})")
-        
-        # Let User select exactly which lap to simulate from
-        min_lap = int(df_ab[df_ab['Driver'] == driver_a]['LapNumber'].min())
-        max_lap = int(df_ab[df_ab['Driver'] == driver_a]['LapNumber'].max())
-        
-        sim_col1, sim_col2, sim_col3 = st.columns([1,1,2])
-        default_val = min(min_lap + 15, max_lap)
-        sim_lap = sim_col1.number_input("Simulate from Lap", min_value=min_lap, max_value=max_lap, value=default_val)
-        next_compound = sim_col2.selectbox("Pit for Compound", ["HARD", "MEDIUM", "SOFT"])
-        comp_map = {"SOFT": 1, "MEDIUM": 2, "HARD": 3}
-        
-        # Grab driver state at sim_lap
-        driver_state_df = ml_data[(ml_data['Driver'] == driver_a) & (ml_data['LapNumber'] == sim_lap)]
-        
-        if driver_state_df.empty:
-            st.warning(f"No valid racing data for {driver_a} on Lap {sim_lap} (might have been in pits or yellow flag). Try another lap.")
-        else:
-            current_state = {
-                'tyre_age': driver_state_df.iloc[0]['tyre_age'],
-                'compound_encoded': driver_state_df.iloc[0]['compound_encoded'],
-                'baseline_pace': driver_state_df.iloc[0]['baseline_pace']
-            }
-            
-            track_env = ml_data[['LapNumber', 'track_evolution', 'TrackTemp']].drop_duplicates('LapNumber')
-            
-            sim_result = simulate_undercut_window(
-                model=model, 
-                current_lap=sim_lap, 
-                current_state=current_state, 
-                track_env=track_env, 
-                pit_loss_delta=pit_loss,
-                next_compound_encoded=comp_map[next_compound]
-            )
-            
-            horizon_laps = list(range(sim_lap, sim_lap + 15))
-            sim_plot_df = pd.DataFrame({
-                'Lap': horizon_laps,
-                'Stay Out Pace': sim_result['stay_out_curve'],
-                'Pit Now Pace': sim_result['pit_now_curve']
-            })
-            
-            # Note: "Pace" means lap time. We want to show cumulative race time to show traditional undercut crossing!
-            # Wait, PRD specifically says: "Crossover lap = first lap where Pit Now curve < Stay Out curve" which means lap time.
-            
-            fig3 = go.Figure()
-            fig3.add_trace(go.Scatter(x=sim_plot_df['Lap'], y=sim_plot_df['Stay Out Pace'], mode='lines', name='Stay Out (Old Tyres)', line=dict(color='red')))
-            fig3.add_trace(go.Scatter(x=sim_plot_df['Lap'], y=sim_plot_df['Pit Now Pace'], mode='lines', name=f'Pit Now ({next_compound})', line=dict(color='cyan')))
-            
-            if sim_result['crossover_lap']:
-                 fig3.add_vline(x=sim_result['crossover_lap'], line_dash="dash", line_color="yellow", annotation_text="Crossover Lap")
-                 
-            fig3.update_layout(title="Prediction: Stay Out vs Pit Now Pace", xaxis_title="Race Lap", yaxis_title="Predicted Lap Time (s)", template="plotly_dark")
-            st.plotly_chart(fig3, use_container_width=True)
-            
-            if sim_result['window_open']:
-                st.success(f"**UNDERCUT WINDOW OPEN!** Pitting {driver_a} now will produce a faster lap time on Lap {sim_result['crossover_lap']}.")
-            elif sim_result['crossover_lap']:
-                st.info(f"Window opens soon. Crossover point is Lap {sim_result['crossover_lap']}.")
-            else:
-                st.error("Window is firmly closed. Staying out is faster for the foreseeable horizon.")
+        st.info("Choose a season and Grand Prix, then load race strategy data to open the analysis dashboard.")
+
+with tab_review:
+    from ui.pages.race_review import render_race_review
+    render_race_review()
